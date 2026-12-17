@@ -727,6 +727,102 @@ func Test_retriableDo_ClosesBodyOnRateLimit(t *testing.T) {
 	}
 }
 
+func Test_retriableDo_TransportErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		method    string
+		wantCalls int
+	}{
+		{http.MethodGet, 4},
+		{http.MethodHead, 4},
+		{http.MethodOptions, 4},
+		{http.MethodPut, 4},
+		{http.MethodDelete, 4},
+		{http.MethodPost, 1},
+		{http.MethodPatch, 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			dofunc := func(_ *http.Request) (*http.Response, error) {
+				calls++
+				return nil, io.ErrUnexpectedEOF
+			}
+
+			req := httptest.NewRequest(tt.method, "/test", nil)
+			initMetrics()
+
+			_, err := retriableDo(dofunc, req)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			assert.Equal(t, tt.wantCalls, calls)
+		})
+	}
+}
+
+func Test_retriableDo_RetriesRateLimitForPost(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	dofunc := func(_ *http.Request) (*http.Response, error) {
+		calls++
+		status := http.StatusTooManyRequests
+		if calls == 2 {
+			status = http.StatusOK
+		}
+		return &http.Response{
+			StatusCode: status,
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/test", nil)
+	initMetrics()
+
+	resp, err := retriableDo(dofunc, req)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, 2, calls)
+}
+
+func Test_retriableDo_StopsWhenContextDone(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	dofunc := func(_ *http.Request) (*http.Response, error) {
+		calls++
+		cancel()
+		return nil, ctx.Err()
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil).WithContext(ctx)
+	initMetrics()
+
+	_, err := retriableDo(dofunc, req)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, calls)
+
+	// A canceled context must also stop the 429 retry loop.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	calls = 0
+	rateLimited := func(_ *http.Request) (*http.Response, error) {
+		calls++
+		cancel2()
+		return &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/test", nil).WithContext(ctx2)
+	_, err = retriableDo(rateLimited, req2)
+	require.Error(t, err)
+	assert.Equal(t, 1, calls)
+}
+
 func Test_restHandler_RetryResendsBody(t *testing.T) {
 	t.Parallel()
 

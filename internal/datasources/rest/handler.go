@@ -393,6 +393,18 @@ func buildRestOutput(statusCode int, body any) any {
 	}
 }
 
+// isIdempotentMethod reports whether a request with the given method can be
+// safely repeated after a transport error.
+func isIdempotentMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace,
+		http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func retriableDo(dofunc func(*http.Request) (*http.Response, error), req *http.Request) (*http.Response, error) {
 	var resp *http.Response
 	retryCount := 0
@@ -427,6 +439,12 @@ func retriableDo(dofunc func(*http.Request) (*http.Response, error), req *http.R
 
 		resp, err = dofunc(req)
 		if err != nil {
+			// A transport error is ambiguous: the server may have processed
+			// the request before the response was lost. Only replay methods
+			// that are safe to repeat, and give up once the context is done.
+			if !isIdempotentMethod(req.Method) || req.Context().Err() != nil {
+				return backoff.Permanent(err)
+			}
 			zerolog.Ctx(req.Context()).Debug().
 				Err(err).
 				Int("retry", retryCount).
@@ -449,7 +467,7 @@ func retriableDo(dofunc func(*http.Request) (*http.Response, error), req *http.R
 		}
 
 		return nil
-	}, backoff.WithMaxRetries(backoff.NewExponentialBackOff(), 3))
+	}, backoff.WithContext(backoff.WithMaxRetries(backoff.NewExponentialBackOff(), 3), req.Context()))
 	if err != nil {
 		zerolog.Ctx(req.Context()).Warn().
 			Err(err).
